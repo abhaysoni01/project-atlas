@@ -5,7 +5,7 @@ Prompt-driven object segmentation and localization for a video, camera, or seque
 ## Design
 
 - `grounder.py` calls an OpenAI-compatible vision chat-completions endpoint in a one-worker background thread. The frame loop only polls the future; it never waits for network completion. It requests a normalized target box, presence flag, and confidence. Credentials come from environment variables or `.env`.
-- `segmenter_tracker.py` initializes a pixel mask with GrabCut from the grounded region, propagates it with sparse optical flow, rejects implausible shifts or weak appearance matches, and reports `LOST` with zero mask area when evidence disappears. Lost tracking triggers asynchronous re-grounding.
+- `segmenter_tracker.py` initializes a pixel mask with GrabCut from the grounded region, propagates local shape changes with dense optical flow inside a padded target region, and rejects implausible motion or weak appearance matches. It compares the current appearance with both an adaptive model and the initial appearance anchor to reduce background drift. Lost tracking reports a zero-area `LOST` mask and triggers asynchronous re-grounding.
 - The cleaned binary mask uses morphological close/open and largest-component selection. Centroid, normalized centroid, tight box, PCA principal-axis angle, area, velocity, and status are derived from that mask.
 - `runner.py` shares that pipeline across video, camera, and frame-directory sources. It writes JSONL spatial records and an annotated MP4 (or live preview).
 
@@ -29,6 +29,26 @@ candidate/vision/.venv/Scripts/python.exe candidate/vision/test_and_benchmark.py
 ```
 
 The script checks a known rotated mask, processes a 640×480 synthetic sequence with the target absent and returning, writes `out/tracks.jsonl` and `out/annotated.mp4`, and prints average/p95 latency and FPS. Its mock box is only for offline verification; use the API grounder for an arbitrary prompt at evaluation.
+
+## Verify tracking on real annotated video
+
+For a quantitative real-video check, download the DAVIS 2017 **TrainVal 480p images and annotations** from the [official DAVIS downloads page](https://davischallenge.org/davis2017/code.html) and extract the archive outside this Git repository. DAVIS provides frames and per-frame object masks; its benchmark page specifies 480p for official metrics. Run one sequence and one object id (the default is 1):
+
+```powershell
+candidate/vision/.venv/Scripts/python.exe candidate/vision/verify_davis.py `
+  --davis-root C:/datasets/DAVIS `
+  --sequence blackswan bear dog `
+  --object-id 1 `
+  --max-frames 120
+```
+
+Pass one or more sequence names after `--sequence`, or run the full extracted dataset with `--all-sequences`. Batch mode creates a folder per sequence and a `dataset_summary.json` with sequence-macro and frame-weighted IoU. Object id 1 is used in every sequence by default; change it with `--object-id` to select another annotation object. Set `--max-frames` to cap work per sequence.
+
+The test derives an initial box from the first ground-truth mask, then lets the local tracker run without any further ground-truth hints. It reports per-frame and mean Intersection-over-Union (IoU), writes predicted masks, a CSV, and an annotated video under `out/davis_eval/`. This measures the visual tracker; it does not measure text understanding or the API grounder.
+
+Observed comparison: across 14 varied sequences and 993 annotated frames, frame-weighted mean IoU increased from 0.360 to 0.439 after changing mask propagation. `car-turn` improved from 0.396 to 0.731; `flamingo` from 0.128 to 0.352; and `gold-fish` from 0.126 to 0.351. `bike-packing` and `bmx-trees` remain weak, so inspect those outputs before treating the tracker as robust. These are project-side IoU measurements, not the official combined DAVIS J&F score. The synthetic 640 x 480 benchmark measured 43 FPS after the change on this machine.
+
+To test language-based object selection on a dataset designed for it, see [Refer-YouTube-VOS](https://youtube-vos.org/dataset/rvos/), which pairs video objects with natural-language expressions. Read the dataset's terms and download instructions before use. The current offline mock-box mode does not consume that dataset's expressions automatically.
 
 ## Run on a video
 

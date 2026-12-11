@@ -80,6 +80,7 @@ class SegmenterTracker:
         self.prev_gray: np.ndarray | None = None
         self.mask: np.ndarray | None = None
         self.appearance: np.ndarray | None = None
+        self.reference_appearance: np.ndarray | None = None
         self.prev_centroid: tuple[float, float] | None = None
         self.prev_timestamp_ms: float | None = None
         self.last_ground_sync_ms: float | None = None
@@ -132,6 +133,8 @@ class SegmenterTracker:
             return False
         self.mask = candidate
         self.appearance = _normalized_histogram(frame, candidate)
+        self.reference_appearance = (None if self.appearance is None
+                                     else self.appearance.copy())
         self.status = "REACQUIRING"
         self.reacquire_frames = 0
         self.prev_centroid = None
@@ -140,40 +143,61 @@ class SegmenterTracker:
     def _warp_mask(self, gray: np.ndarray) -> tuple[np.ndarray | None, float, float]:
         if self.mask is None or self.prev_gray is None:
             return None, 0.0, 0.0
-        previous = (self.mask > 0).astype(np.uint8)
-        points = cv2.goodFeaturesToTrack(
-            self.prev_gray, maxCorners=120, qualityLevel=0.01, minDistance=4,
-            mask=self.mask, blockSize=5,
-        )
-        if points is None or len(points) < 3:
+        previous = (self.mask > 0).astype(np.uint8) * 255
+        ys, xs = np.nonzero(previous)
+        if len(xs) < 3:
             return None, 0.0, 0.0
-        next_points, status, errors = cv2.calcOpticalFlowPyrLK(
-            self.prev_gray, gray, points, None,
-            winSize=(15, 15), maxLevel=2,
-            criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 15, 0.03),
+        height, width = previous.shape
+        # Dense flow only needs a padded neighborhood around the target.
+        # Restricting the calculation keeps the CPU path usable at 480p.
+        box_w = int(xs.max() - xs.min() + 1)
+        box_h = int(ys.max() - ys.min() + 1)
+        margin_x = max(24, int(box_w * 0.35))
+        margin_y = max(24, int(box_h * 0.35))
+        x0 = max(0, int(xs.min()) - margin_x)
+        x1 = min(width, int(xs.max()) + margin_x + 1)
+        y0 = max(0, int(ys.min()) - margin_y)
+        y1 = min(height, int(ys.max()) + margin_y + 1)
+        previous_roi = previous[y0:y1, x0:x1]
+        previous_gray_roi = self.prev_gray[y0:y1, x0:x1]
+        gray_roi = gray[y0:y1, x0:x1]
+        forward = cv2.calcOpticalFlowFarneback(
+            previous_gray_roi, gray_roi, None, 0.5, 2, 11, 2, 5, 1.1, 0,
         )
-        if next_points is None or status is None:
+        backward = cv2.calcOpticalFlowFarneback(
+            gray_roi, previous_gray_roi, None, 0.5, 2, 11, 2, 5, 1.1, 0,
+        )
+        ys_local, xs_local = np.nonzero(previous_roi)
+        dx = forward[ys_local, xs_local, 0]
+        dy = forward[ys_local, xs_local, 1]
+        next_x = np.rint(xs_local + dx).astype(np.int32)
+        next_y = np.rint(ys_local + dy).astype(np.int32)
+        roi_h, roi_w = previous_roi.shape
+        in_bounds = ((next_x >= 0) & (next_x < roi_w)
+                     & (next_y >= 0) & (next_y < roi_h))
+        if int(in_bounds.sum()) < 3:
             return None, 0.0, 0.0
-        good = status.reshape(-1).astype(bool)
-        if int(good.sum()) < 3:
-            return None, float(good.mean()), 0.0
-        src = points.reshape(-1, 2)[good]
-        dst = next_points.reshape(-1, 2)[good]
-        affine, inliers = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC,
-                                                       ransacReprojThreshold=3.0)
-        if affine is None:
-            shift = np.median(dst - src, axis=0)
-            affine = np.array([[1.0, 0.0, shift[0]], [0.0, 1.0, shift[1]]], np.float32)
-            inlier_fraction = float(good.mean())
-        else:
-            inlier_fraction = float(np.asarray(inliers).mean()) if inliers is not None else float(good.mean())
-        # Median observed point displacement remains meaningful when an
-        # object rotates around the frame center (affine translation alone does not).
-        shift_mag = float(np.linalg.norm(np.median(dst - src, axis=0)))
-        h, w = self.mask.shape[:2]
-        warped = cv2.warpAffine(previous, affine, (w, h), flags=cv2.INTER_NEAREST,
-                                borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-        return warped * 255, inlier_fraction, shift_mag
+        xs_local, ys_local = xs_local[in_bounds], ys_local[in_bounds]
+        next_x, next_y = next_x[in_bounds], next_y[in_bounds]
+        displacement = np.column_stack((dx[in_bounds], dy[in_bounds]))
+        # Reject inconsistent flow around occlusions and motion boundaries.
+        reverse = backward[next_y, next_x]
+        round_trip = np.linalg.norm(displacement + reverse, axis=1)
+        inlier_fraction = float(np.mean(round_trip <= 1.5))
+        shift_mag = float(np.linalg.norm(np.median(displacement, axis=0)))
+
+        # Backward remapping moves each destination pixel to the matching
+        # source pixel, preserving local shape changes better than one affine
+        # transform for the whole object.
+        grid_x, grid_y = np.meshgrid(np.arange(roi_w, dtype=np.float32),
+                                     np.arange(roi_h, dtype=np.float32))
+        map_x = grid_x + backward[:, :, 0]
+        map_y = grid_y + backward[:, :, 1]
+        warped_roi = cv2.remap(previous_roi, map_x, map_y, cv2.INTER_NEAREST,
+                           borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        warped = np.zeros_like(previous)
+        warped[y0:y1, x0:x1] = warped_roi
+        return warped, inlier_fraction, shift_mag
 
     def process_frame(self, frame: np.ndarray, timestamp: float, description: str) -> dict[str, Any]:
         """Process a BGR frame. Timestamp is seconds on the input media clock."""
@@ -200,12 +224,25 @@ class SegmenterTracker:
                 area_ratio = candidate_area / previous_area
                 appearance_score = 0.0
                 if hist is not None and self.appearance is not None:
-                    distance = cv2.compareHist(self.appearance, hist, cv2.HISTCMP_BHATTACHARYYA)
-                    appearance_score = max(0.0, 1.0 - float(distance))
+                    adaptive_distance = cv2.compareHist(
+                        self.appearance, hist, cv2.HISTCMP_BHATTACHARYYA,
+                    )
+                    adaptive_score = max(0.0, 1.0 - float(adaptive_distance))
+                    if self.reference_appearance is None:
+                        appearance_score = adaptive_score
+                    else:
+                        reference_distance = cv2.compareHist(
+                            self.reference_appearance, hist,
+                            cv2.HISTCMP_BHATTACHARYYA,
+                        )
+                        reference_score = max(0.0, 1.0 - float(reference_distance))
+                        # Keep the first view as an anchor so gradual background
+                        # contamination cannot silently redefine the target.
+                        appearance_score = 0.5 * adaptive_score + 0.5 * reference_score
                 max_shift = max(80.0, 0.20 * math.hypot(width, height))
                 plausible = shift <= max_shift and 0.30 <= area_ratio <= 3.0
                 confidence = 0.55 * flow_confidence + 0.45 * appearance_score
-                if plausible and candidate_area >= 24 and appearance_score >= 0.18 and confidence >= 0.20:
+                if plausible and candidate_area >= 24 and appearance_score >= 0.30 and confidence >= 0.20:
                     self.mask = candidate
                     self._last_confidence = confidence
                     # Slowly adapt the appearance model to illumination changes.
