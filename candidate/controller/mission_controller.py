@@ -14,7 +14,7 @@ sys.path.insert(0, str(REPO_ROOT / "sdk" / "python"))
 from atlas_client import AtlasClient  # noqa: E402
 
 
-SPEED = 0.65
+SPEED = 1.0
 # The route is planned for the TCP, but the collision envelope also includes
 # the held module. Include its half-diagonal plus a small clearance in XY.
 SAFE_MARGIN = 0.105
@@ -54,12 +54,42 @@ def _obstacle_vertices(obstacle: dict[str, Any], margin: float) -> list[tuple[fl
 
 
 def _safe_height(obstacles: list[dict[str, Any]]) -> float:
-    # Box obstacles can be crossed above; tall cylinders are routed around.
-    tops = [
-        float(o["position"][2]) + float(o["size"][2]) / 2
-        for o in obstacles if o.get("type") == "box" and "size" in o
-    ]
-    return min(0.94, max(0.62, max(tops, default=0.0) + 0.16))
+    """Choose a low collision-clearance band, including under overhead ducts."""
+    floor_z, ceiling_z = 0.40, 1.04
+    clearance = 0.06  # half the carried module height plus a small margin
+    forbidden: list[tuple[float, float]] = []
+    for obstacle in obstacles:
+        if obstacle.get("type") != "box" or "size" not in obstacle:
+            # Tall cylinders are handled by lateral routing rather than flying over.
+            continue
+        center_z = float(obstacle["position"][2])
+        half_height = float(obstacle["size"][2]) / 2
+        forbidden.append((center_z - half_height - clearance,
+                          center_z + half_height + clearance))
+
+    forbidden.sort()
+    merged: list[list[float]] = []
+    for low, high in forbidden:
+        if not merged or low > merged[-1][1]:
+            merged.append([low, high])
+        else:
+            merged[-1][1] = max(merged[-1][1], high)
+
+    gaps: list[tuple[float, float]] = []
+    cursor = floor_z
+    for low, high in merged:
+        if low - cursor >= 0.10:
+            gaps.append((cursor, min(low, ceiling_z)))
+        cursor = max(cursor, high)
+    if ceiling_z - cursor >= 0.10:
+        gaps.append((cursor, ceiling_z))
+
+    # Prefer the lowest viable band to reduce lift and joint travel. A little
+    # inset from its lower edge retains margin from the preceding obstacle.
+    if gaps:
+        low, high = gaps[0]
+        return round(min(high - 0.04, low + 0.08), 4)
+    return 0.62
 
 
 def _choose_ik(client: AtlasClient, pose: dict[str, Any], seed: list[float]) -> list[float] | None:
