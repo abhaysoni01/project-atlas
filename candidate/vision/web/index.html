@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Project Atlas Vision Tracker</title>
+  <style>
+    :root { color-scheme: light; --ink:#173149; --muted:#526b7d; --line:#d9e3ec; --blue:#1468a8; --green:#16784d; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:#f3f7fa; color:var(--ink); font:16px/1.5 system-ui,Segoe UI,sans-serif; }
+    main { max-width:1120px; margin:0 auto; padding:26px 18px 44px; }
+    header { margin-bottom:18px; }
+    h1 { margin:0 0 6px; font-size:clamp(1.7rem,4vw,2.4rem); }
+    p { color:var(--muted); margin:6px 0 12px; }
+    .card { background:white; border:1px solid var(--line); border-radius:14px; padding:18px; margin:14px 0; }
+    .controls { display:grid; grid-template-columns:2fr 1fr; gap:14px; align-items:end; }
+    label { display:block; font-size:.9rem; font-weight:650; margin-bottom:5px; }
+    input,select,button { width:100%; min-height:42px; border:1px solid #b8c9d8; border-radius:8px; padding:9px 11px; font:inherit; }
+    .box { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; }
+    button { background:var(--blue); border-color:var(--blue); color:white; font-weight:700; cursor:pointer; }
+    button.secondary { background:white; color:var(--ink); border-color:#b8c9d8; }
+    button:disabled { opacity:.55; cursor:wait; }
+    .actions { display:flex; gap:10px; margin-top:14px; }
+    .actions button { width:auto; min-width:130px; }
+    .hint { font-size:.88rem; }
+    .video-grid { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+    .video-grid figure { margin:0; }
+    .video-grid figcaption { color:var(--muted); font-size:.88rem; margin-bottom:6px; }
+    video,img { display:block; width:100%; max-height:62vh; object-fit:contain; background:#101a22; border-radius:9px; }
+    #overlay { min-height:180px; }
+    #metrics { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
+    .metric { background:#edf4f9; border-radius:99px; padding:5px 10px; font-size:.9rem; }
+    #message { min-height:1.5em; margin-top:10px; color:var(--muted); }
+    #message.error { color:#a12323; }
+    .warning { border-left:4px solid #d89018; padding-left:12px; }
+    @media(max-width:700px) { .controls,.video-grid { grid-template-columns:1fr; } .actions button { flex:1; } }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Project Atlas Vision Tracker</h1>
+    <p>Run the Python tracker from a browser on this computer. The camera feed stays on this computer; prompt frames go to the configured vision API only in API mode.</p>
+  </header>
+  <section class="card">
+    <div class="controls">
+      <div>
+        <label for="prompt">What should it track?</label>
+        <input id="prompt" value="the object in the center of the frame" autocomplete="off">
+      </div>
+      <div>
+        <label for="mode">Grounding mode</label>
+        <select id="mode">
+          <option value="mock">Mock box (no API; tests camera and tracker wiring)</option>
+          <option value="api">Vision API (tests prompt grounding)</option>
+        </select>
+      </div>
+    </div>
+    <div style="max-width:320px;margin-top:12px">
+      <label for="recheck">Ask the vision model to re-check every N frames</label>
+      <input id="recheck" type="number" min="15" max="300" step="15" value="60">
+      <p class="hint">Lower values can correct drift sooner, but send more API requests. Mock mode ignores this setting.</p>
+    </div>
+    <div id="mock-controls" style="margin-top:12px">
+      <label>Mock box as fractions of the frame: left, top, width, height</label>
+      <div class="box">
+        <input id="box-x" type="number" min="0" max="1" step="0.01" value="0.30" aria-label="Box left">
+        <input id="box-y" type="number" min="0" max="1" step="0.01" value="0.20" aria-label="Box top">
+        <input id="box-w" type="number" min="0.01" max="1" step="0.01" value="0.40" aria-label="Box width">
+        <input id="box-h" type="number" min="0.01" max="1" step="0.01" value="0.55" aria-label="Box height">
+      </div>
+      <p class="hint">Put the target inside this rectangle. The mock mode does not understand the prompt.</p>
+    </div>
+    <div class="actions">
+      <button id="start">Start camera tracking</button>
+      <button id="stop" class="secondary" disabled>Stop</button>
+    </div>
+    <p id="message" role="status">Choose mock mode to check the camera without an API key.</p>
+    <div id="metrics"></div>
+  </section>
+  <section class="card video-grid">
+    <figure><figcaption>Camera</figcaption><video id="camera" autoplay muted playsinline></video></figure>
+    <figure><figcaption>Tracker output</figcaption><img id="overlay" alt="Annotated camera frame appears here"></figure>
+  </section>
+  <section class="card warning">
+    <strong>Accuracy note:</strong> this page displays the existing tracker; it does not make its masks more accurate. The current OpenCV tracker can drift. For the stronger tracking path, replace mask propagation with a video segmentation model such as SAM 2, then compare it on DAVIS before relying on it.
+  </section>
+</main>
+<script>
+  const camera = document.getElementById('camera');
+  const overlay = document.getElementById('overlay');
+  const message = document.getElementById('message');
+  const startButton = document.getElementById('start');
+  const stopButton = document.getElementById('stop');
+  const mode = document.getElementById('mode');
+  let stream = null;
+  let running = false;
+  let canvas = document.createElement('canvas');
+  let oldImageUrl = null;
+
+  function setMessage(text, isError=false) {
+    message.textContent = text;
+    message.classList.toggle('error', isError);
+  }
+  mode.addEventListener('change', () => {
+    document.getElementById('mock-controls').hidden = mode.value !== 'mock';
+  });
+
+  async function start() {
+    startButton.disabled = true;
+    setMessage('Requesting camera access...');
+    try {
+      const request = {prompt: document.getElementById('prompt').value.trim(), mode: mode.value,
+        recheck_interval: Number(document.getElementById('recheck').value)};
+      if (!request.prompt) throw new Error('Enter a prompt first.');
+      if (mode.value === 'mock') {
+        request.box = ['x','y','w','h'].map(k => Number(document.getElementById(`box-${k}`).value));
+      }
+      const reset = await fetch('/reset', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(request)});
+      const resetResult = await reset.json();
+      if (!reset.ok) throw new Error(resetResult.error || 'Could not start tracker.');
+      stream = await navigator.mediaDevices.getUserMedia({video:{width:{ideal:640},height:{ideal:480}},audio:false});
+      camera.srcObject = stream;
+      await camera.play();
+      running = true;
+      stopButton.disabled = false;
+      setMessage('Tracking is running. Press Stop when finished.');
+      pumpFrames();
+    } catch (error) {
+      stop();
+      setMessage(error.message || String(error), true);
+      startButton.disabled = false;
+    }
+  }
+
+  async function pumpFrames() {
+    while (running) {
+      if (camera.readyState >= 2) {
+        const scale = Math.min(1, 640 / camera.videoWidth);
+        canvas.width = Math.round(camera.videoWidth * scale);
+        canvas.height = Math.round(camera.videoHeight * scale);
+        const ctx = canvas.getContext('2d', {willReadFrequently:false});
+        ctx.drawImage(camera, 0, 0, canvas.width, canvas.height);
+        const jpeg = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.78));
+        try {
+          const response = await fetch('/frame', {method:'POST', headers:{'Content-Type':'image/jpeg'}, body:jpeg});
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.error || 'Frame processing failed.');
+          const bytes = Uint8Array.from(atob(result.image), c => c.charCodeAt(0));
+          const url = URL.createObjectURL(new Blob([bytes], {type:'image/jpeg'}));
+          overlay.src = url;
+          if (oldImageUrl) URL.revokeObjectURL(oldImageUrl);
+          oldImageUrl = url;
+          const m = result.metrics;
+          document.getElementById('metrics').innerHTML = '';
+          for (const [key,value] of Object.entries({Status:m.status, Area:`${m.area_px} px`, Center:m.centroid_px ? m.centroid_px.map(v=>Math.round(v)).join(', ') : 'n/a', FPS:m.fps.toFixed(1)})) {
+            const item = document.createElement('span'); item.className='metric'; item.textContent=`${key}: ${value}`;
+            document.getElementById('metrics').appendChild(item);
+          }
+          if (result.grounder_error) setMessage(`Grounder error: ${result.grounder_error}`, true);
+        } catch (error) {
+          setMessage(error.message || String(error), true);
+          stop();
+          break;
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+
+  function stop() {
+    running = false;
+    if (stream) { stream.getTracks().forEach(track => track.stop()); stream = null; }
+    camera.srcObject = null;
+    startButton.disabled = false;
+    stopButton.disabled = true;
+  }
+  startButton.addEventListener('click', start);
+  stopButton.addEventListener('click', () => { stop(); setMessage('Camera stopped.'); });
+</script>
+</body>
+</html>

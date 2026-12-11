@@ -99,4 +99,14 @@ candidate/vision/.venv/Scripts/python.exe candidate/vision/runner.py `
   --mock-box 0.30,0.20,0.25,0.40
 ```
 
+## Open the tracker in a browser
+
+Start the local web page from the repository root:
+
+```powershell
+candidate/vision/.venv/Scripts/python.exe candidate/vision/web_app.py
+```
+
+Open `http://127.0.0.1:8765` in a browser and allow camera access. Mock-box mode checks the camera and mask pipeline without an API key; API mode uses the values in `candidate/vision/.env` to understand the text prompt. The page has a re-check interval setting: lower values can correct drift sooner, but increase vision API requests. The server binds to this computer only. It returns annotated frames to the browser and does not make a public website.
+
 For lower-resolution CPUs, `--scale 0.75` scales frames before processing. The output coordinates and boxes then refer to the processed resolution.

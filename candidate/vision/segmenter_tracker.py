@@ -71,7 +71,7 @@ def _normalized_histogram(frame: np.ndarray, mask: np.ndarray) -> np.ndarray | N
 
 
 class SegmenterTracker:
-    """Frame processor using an async grounder and a sparse-flow mask tracker."""
+    """Frame processor using an async grounder and a dense-flow mask tracker."""
 
     def __init__(self, grounder: Any, recheck_interval: int = 90) -> None:
         self.grounder = grounder
