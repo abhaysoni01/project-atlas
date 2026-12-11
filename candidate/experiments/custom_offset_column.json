@@ -1,0 +1,69 @@
+{
+  "id": "custom_offset_column",
+  "name": "Custom — Offset Tall Column",
+  "level": 1,
+  "description": "Custom validation layout with a tall offset column that requires a dynamically generated lateral bypass.",
+  "workspace": {
+    "xMin": -0.75,
+    "xMax": 0.85,
+    "yMin": -0.80,
+    "yMax": 0.80,
+    "zMin": 0.0,
+    "zMax": 1.15
+  },
+  "initialJoints": [0, 0, 0, 0, 1.5707963267948966, 0],
+  "platforms": [
+    {
+      "id": "source_station",
+      "label": "Source Station A",
+      "role": "source",
+      "position": [0.46, -0.34, 0.02],
+      "size": [0.18, 0.18, 0.04],
+      "yaw": 0
+    },
+    {
+      "id": "destination_station",
+      "label": "Processing Station B",
+      "role": "destination",
+      "position": [0.46, 0.34, 0.02],
+      "size": [0.18, 0.18, 0.04],
+      "yaw": 0
+    }
+  ],
+  "objects": [
+    {
+      "id": "EM-01",
+      "name": "Energy Module 01",
+      "position": [0.46, -0.34, 0.08],
+      "yaw": 0.15,
+      "size": [0.07, 0.07, 0.08]
+    }
+  ],
+  "destination": {
+    "id": "destination_station",
+    "targetObjectId": "EM-01",
+    "position": [0.46, 0.34, 0.08],
+    "surfaceZ": 0.04,
+    "tolerance": 0.025,
+    "zTolerance": 0.012,
+    "yawTolerance": null
+  },
+  "obstacles": [
+    {
+      "id": "offset_sensor_column",
+      "type": "cylinder",
+      "position": [0.49, 0.02, 0.32],
+      "radius": 0.075,
+      "height": 0.64
+    }
+  ],
+  "sensorNoise": {
+    "enabled": false,
+    "maxPositionError": 0,
+    "maxYawError": 0
+  },
+  "faultInjection": {
+    "enabled": false,
+    "gripperSlipAttempts": 0
+  }
+}
