@@ -27,6 +27,9 @@
     .video-grid figure { margin:0; }
     .video-grid figcaption { color:var(--muted); font-size:.88rem; margin-bottom:6px; }
     video,img { display:block; width:100%; max-height:62vh; object-fit:contain; background:#101a22; border-radius:9px; }
+    .camera-wrap { position:relative; width:100%; }
+    #selection-layer { position:absolute; inset:0; width:100%; height:100%; touch-action:none; pointer-events:none; }
+    #selection-layer.selecting { pointer-events:auto; cursor:crosshair; }
     #overlay { min-height:180px; }
     #metrics { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
     .metric { background:#edf4f9; border-radius:99px; padding:5px 10px; font-size:.9rem; }
@@ -51,6 +54,7 @@
       <div>
         <label for="mode">Grounding mode</label>
         <select id="mode">
+          <option value="manual">Select object by drawing a box (no API)</option>
           <option value="mock">Mock box (no API; tests camera and tracker wiring)</option>
           <option value="api">Vision API (tests prompt grounding)</option>
         </select>
@@ -61,7 +65,7 @@
       <input id="recheck" type="number" min="15" max="300" step="15" value="60">
       <p class="hint">Lower values can correct drift sooner, but send more API requests. Mock mode ignores this setting.</p>
     </div>
-    <div id="mock-controls" style="margin-top:12px">
+    <div id="mock-controls" style="margin-top:12px" hidden>
       <label>Mock box as fractions of the frame: left, top, width, height</label>
       <div class="box">
         <input id="box-x" type="number" min="0" max="1" step="0.01" value="0.30" aria-label="Box left">
@@ -71,6 +75,7 @@
       </div>
       <p class="hint">Put the target inside this rectangle. The mock mode does not understand the prompt.</p>
     </div>
+    <p id="manual-hint" class="hint" hidden>After the camera opens, click and drag a box around the object you want to track.</p>
     <div class="actions">
       <button id="start">Start camera tracking</button>
       <button id="stop" class="secondary" disabled>Stop</button>
@@ -79,7 +84,7 @@
     <div id="metrics"></div>
   </section>
   <section class="card video-grid">
-    <figure><figcaption>Camera</figcaption><video id="camera" autoplay muted playsinline></video></figure>
+    <figure><figcaption>Camera (drag around the object in manual mode)</figcaption><div class="camera-wrap"><video id="camera" autoplay muted playsinline></video><canvas id="selection-layer"></canvas></div></figure>
     <figure><figcaption>Tracker output</figcaption><img id="overlay" alt="Annotated camera frame appears here"></figure>
   </section>
   <section class="card warning">
@@ -89,6 +94,7 @@
 <script>
   const camera = document.getElementById('camera');
   const overlay = document.getElementById('overlay');
+  const selectionLayer = document.getElementById('selection-layer');
   const message = document.getElementById('message');
   const startButton = document.getElementById('start');
   const stopButton = document.getElementById('stop');
@@ -97,6 +103,10 @@
   let running = false;
   let canvas = document.createElement('canvas');
   let oldImageUrl = null;
+  let selecting = false;
+  let dragStart = null;
+  let selectedBox = null;
+  let manualSetup = null;
 
   function setMessage(text, isError=false) {
     message.textContent = text;
@@ -104,7 +114,82 @@
   }
   mode.addEventListener('change', () => {
     document.getElementById('mock-controls').hidden = mode.value !== 'mock';
+    document.getElementById('manual-hint').hidden = mode.value !== 'manual';
   });
+  document.getElementById('manual-hint').hidden = mode.value !== 'manual';
+
+  function videoContentRect() {
+    const rect = selectionLayer.getBoundingClientRect();
+    const scale = Math.min(rect.width / camera.videoWidth, rect.height / camera.videoHeight);
+    const width = camera.videoWidth * scale;
+    const height = camera.videoHeight * scale;
+    return {rect, width, height, left:(rect.width-width)/2, top:(rect.height-height)/2};
+  }
+
+  function normalizedPoint(event) {
+    const content = videoContentRect();
+    const x = (event.clientX - content.rect.left - content.left) / content.width;
+    const y = (event.clientY - content.rect.top - content.top) / content.height;
+    return {x:Math.max(0,Math.min(1,x)), y:Math.max(0,Math.min(1,y))};
+  }
+
+  function drawSelection(box) {
+    const rect = selectionLayer.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    selectionLayer.width = Math.max(1, Math.round(rect.width*dpr));
+    selectionLayer.height = Math.max(1, Math.round(rect.height*dpr));
+    const ctx = selectionLayer.getContext('2d');
+    ctx.scale(dpr,dpr);
+    ctx.clearRect(0,0,rect.width,rect.height);
+    if (!box || !camera.videoWidth) return;
+    const content = videoContentRect();
+    ctx.strokeStyle='#ffe34d'; ctx.lineWidth=3; ctx.setLineDash([7,4]);
+    ctx.fillStyle='rgba(255,227,77,.14)';
+    const x=content.left+box.x*content.width, y=content.top+box.y*content.height;
+    const w=box.w*content.width, h=box.h*content.height;
+    ctx.fillRect(x,y,w,h); ctx.strokeRect(x,y,w,h);
+  }
+
+  selectionLayer.addEventListener('pointerdown', event => {
+    if (!selecting) return;
+    dragStart = normalizedPoint(event);
+    selectionLayer.setPointerCapture(event.pointerId);
+    drawSelection({x:dragStart.x,y:dragStart.y,w:0,h:0});
+  });
+  selectionLayer.addEventListener('pointermove', event => {
+    if (!selecting || !dragStart) return;
+    const point=normalizedPoint(event);
+    const box={x:Math.min(dragStart.x,point.x),y:Math.min(dragStart.y,point.y),
+      w:Math.abs(point.x-dragStart.x),h:Math.abs(point.y-dragStart.y)};
+    drawSelection(box);
+  });
+  selectionLayer.addEventListener('pointerup', async event => {
+    if (!selecting || !dragStart) return;
+    const point=normalizedPoint(event);
+    selectedBox={x:Math.min(dragStart.x,point.x),y:Math.min(dragStart.y,point.y),
+      w:Math.abs(point.x-dragStart.x),h:Math.abs(point.y-dragStart.y)};
+    dragStart=null;
+    if (selectedBox.w<0.015 || selectedBox.h<0.015) {
+      selectedBox=null; drawSelection(null);
+      setMessage('That box is too small. Drag a larger box around the object.',true);
+      return;
+    }
+    drawSelection(selectedBox);
+    selecting=false; selectionLayer.classList.remove('selecting');
+    await initializeManualTracker(selectedBox);
+  });
+
+  async function initializeManualTracker(box) {
+    try {
+      const response=await fetch('/reset',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({...manualSetup,box:[box.x,box.y,box.w,box.h]})});
+      const result=await response.json();
+      if (!response.ok) throw new Error(result.error||'Could not initialize selection.');
+      running=true;
+      setMessage('Manual selection set. Tracking started; reselect if it loses the object.');
+      pumpFrames();
+    } catch(error) { setMessage(error.message||String(error),true); stop(); }
+  }
 
   async function start() {
     startButton.disabled = true;
@@ -112,20 +197,30 @@
     try {
       const request = {prompt: document.getElementById('prompt').value.trim(), mode: mode.value,
         recheck_interval: Number(document.getElementById('recheck').value)};
-      if (!request.prompt) throw new Error('Enter a prompt first.');
+      if (mode.value !== 'manual' && !request.prompt) throw new Error('Enter a prompt first.');
+      if (mode.value === 'manual' && !request.prompt) request.prompt='manually selected object';
       if (mode.value === 'mock') {
         request.box = ['x','y','w','h'].map(k => Number(document.getElementById(`box-${k}`).value));
       }
-      const reset = await fetch('/reset', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(request)});
-      const resetResult = await reset.json();
-      if (!reset.ok) throw new Error(resetResult.error || 'Could not start tracker.');
+      if (mode.value === 'manual') {
+        manualSetup=request;
+      } else {
+        const reset = await fetch('/reset', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(request)});
+        const resetResult = await reset.json();
+        if (!reset.ok) throw new Error(resetResult.error || 'Could not start tracker.');
+      }
       stream = await navigator.mediaDevices.getUserMedia({video:{width:{ideal:640},height:{ideal:480}},audio:false});
       camera.srcObject = stream;
       await camera.play();
-      running = true;
       stopButton.disabled = false;
-      setMessage('Tracking is running. Press Stop when finished.');
-      pumpFrames();
+      if (mode.value === 'manual') {
+        selecting=true; selectionLayer.classList.add('selecting');
+        setMessage('Click and drag around the object in the camera frame.');
+      } else {
+        running = true;
+        setMessage('Tracking is running. Press Stop when finished.');
+        pumpFrames();
+      }
     } catch (error) {
       stop();
       setMessage(error.message || String(error), true);
@@ -170,6 +265,8 @@
 
   function stop() {
     running = false;
+    selecting=false; dragStart=null; manualSetup=null; selectedBox=null;
+    selectionLayer.classList.remove('selecting'); drawSelection(null);
     if (stream) { stream.getTracks().forEach(track => track.stop()); stream = null; }
     camera.srcObject = null;
     startButton.disabled = false;

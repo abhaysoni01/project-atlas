@@ -24,6 +24,31 @@ PAGE = ROOT / "web" / "index.html"
 MAX_FRAME_BYTES = 5 * 1024 * 1024
 
 
+class ManualBoxGrounder:
+    """Use one browser-drawn box, then report no automatic re-detection."""
+
+    def __init__(self, box: list[float]) -> None:
+        self.ready: dict[str, Any] | None = {
+            "present": True, "bbox": list(box), "bbox_normalized": True,
+            "confidence": 1.0,
+        }
+        self.last_error: str | None = None
+
+    @property
+    def pending(self) -> bool:
+        return self.ready is not None
+
+    def poll(self) -> dict[str, Any] | None:
+        result, self.ready = self.ready, None
+        return result
+
+    def submit(self, _frame: np.ndarray, _description: str) -> None:
+        self.ready = {"present": False}
+
+    def close(self) -> None:
+        pass
+
+
 class TrackerSession:
     def __init__(self) -> None:
         self.lock = threading.RLock()
@@ -36,8 +61,15 @@ class TrackerSession:
         with self.lock:
             if self.grounder is not None:
                 self.grounder.close()
-            self.grounder = VisionGrounder(mock_bbox=box if mode == "mock" else None)
-            self.tracker = SegmenterTracker(self.grounder, recheck_interval=recheck_interval)
+            if mode == "manual":
+                assert box is not None
+                self.grounder = ManualBoxGrounder(box)
+                self.tracker = SegmenterTracker(self.grounder, recheck_interval=1_000_000)
+                # The seed is already available; don't immediately request a re-check.
+                self.tracker.last_ground_submitted = 1
+            else:
+                self.grounder = VisionGrounder(mock_bbox=box if mode == "mock" else None)
+                self.tracker = SegmenterTracker(self.grounder, recheck_interval=recheck_interval)
             self.prompt = prompt
 
     def process(self, encoded_frame: bytes) -> dict[str, Any]:
@@ -118,7 +150,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self._json(404, {"error": "Not found"})
         except (ValueError, RuntimeError, json.JSONDecodeError) as exc:
             self._json(400, {"error": str(exc)})
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
     def _body(self, maximum: int) -> bytes:
@@ -136,8 +168,8 @@ class RequestHandler(BaseHTTPRequestHandler):
         mode = request.get("mode")
         if not prompt:
             raise ValueError("Enter a target description")
-        if mode not in {"mock", "api"}:
-            raise ValueError("Choose mock or API grounding mode")
+        if mode not in {"manual", "mock", "api"}:
+            raise ValueError("Choose manual, mock, or API grounding mode")
         try:
             recheck_interval = int(request.get("recheck_interval", 60))
         except (TypeError, ValueError) as exc:
@@ -145,13 +177,13 @@ class RequestHandler(BaseHTTPRequestHandler):
         if not 15 <= recheck_interval <= 300:
             raise ValueError("Re-check interval must be from 15 to 300 frames")
         box = None
-        if mode == "mock":
+        if mode in {"manual", "mock"}:
             box = request.get("box")
             if (not isinstance(box, list) or len(box) != 4
                     or any(not isinstance(value, (int, float)) for value in box)
                     or any(value < 0 or value > 1 for value in box)
                     or box[2] <= 0 or box[3] <= 0):
-                raise ValueError("Mock box needs normalized x,y,width,height values in [0,1]")
+                raise ValueError("Selection needs normalized x,y,width,height values in [0,1]")
         else:
             import os
             missing = [key for key in ("VISION_API_URL", "VISION_API_KEY", "VISION_MODEL")
