@@ -78,6 +78,7 @@
     <p id="manual-hint" class="hint" hidden>After the camera opens, click and drag a box around the object you want to track.</p>
     <div class="actions">
       <button id="start">Start camera tracking</button>
+      <button id="reselect" class="secondary" disabled hidden>Reselect object</button>
       <button id="stop" class="secondary" disabled>Stop</button>
     </div>
     <p id="message" role="status">Choose mock mode to check the camera without an API key.</p>
@@ -97,6 +98,7 @@
   const selectionLayer = document.getElementById('selection-layer');
   const message = document.getElementById('message');
   const startButton = document.getElementById('start');
+  const reselectButton = document.getElementById('reselect');
   const stopButton = document.getElementById('stop');
   const mode = document.getElementById('mode');
   let stream = null;
@@ -186,6 +188,8 @@
       const result=await response.json();
       if (!response.ok) throw new Error(result.error||'Could not initialize selection.');
       running=true;
+      reselectButton.hidden=false;
+      reselectButton.disabled=false;
       setMessage('Manual selection set. Tracking started; reselect if it loses the object.');
       pumpFrames();
     } catch(error) { setMessage(error.message||String(error),true); stop(); }
@@ -253,6 +257,15 @@
             document.getElementById('metrics').appendChild(item);
           }
           if (result.grounder_error) setMessage(`Grounder error: ${result.grounder_error}`, true);
+          if (m.status === 'LOST' && mode.value === 'manual') {
+            running=false;
+            selecting=true;
+            selectionLayer.classList.add('selecting');
+            reselectButton.hidden=false;
+            reselectButton.disabled=false;
+            setMessage('Tracker lost the object. When it is visible again, draw a fresh box to resume tracking.',true);
+            break;
+          }
         } catch (error) {
           setMessage(error.message || String(error), true);
           stop();
@@ -270,9 +283,17 @@
     if (stream) { stream.getTracks().forEach(track => track.stop()); stream = null; }
     camera.srcObject = null;
     startButton.disabled = false;
+    reselectButton.disabled = true;
+    reselectButton.hidden = true;
     stopButton.disabled = true;
   }
   startButton.addEventListener('click', start);
+  reselectButton.addEventListener('click', () => {
+    if (!stream) return;
+    running=false; selecting=true; dragStart=null;
+    selectionLayer.classList.add('selecting');
+    setMessage('Draw a new box around the object in the live camera frame.');
+  });
   stopButton.addEventListener('click', () => { stop(); setMessage('Camera stopped.'); });
 </script>
 </body>
